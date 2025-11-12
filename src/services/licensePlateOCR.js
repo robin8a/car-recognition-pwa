@@ -1,100 +1,111 @@
 /**
  * License plate OCR service using Tesseract.js
- * First segments the car, then finds license plate in the segmented region
+ * Uses YOLO-style detection to find license plate regions
  */
 import Tesseract from 'tesseract.js';
-import { enhanceContrast, toGrayscale, cropImage } from '../utils/imagePreprocessing';
+import { enhanceContrast, toGrayscale, cropImage, applyThreshold, upscaleIfNeeded } from '../utils/imagePreprocessing';
+import { detectLicensePlateOpenCV } from './licensePlateDetectionOpenCV';
 
 /**
- * Find rectangular regions that could be license plates in the segmented car region
+ * Perform OCR on a single candidate region with multiple preprocessing methods
  * @param {HTMLImageElement|HTMLCanvasElement} image - Original image
- * @param {Uint8Array} segmentationMap - Segmentation map from DeepLab
- * @param {number} width - Image width
- * @param {number} height - Image height
- * @param {number} segWidth - Segmentation map width
- * @param {number} segHeight - Segmentation map height
- * @param {number|null} carClassIndex - Class index for car/vehicle, or null to use entire image
- * @param {boolean} useEntireImage - If true, use entire image instead of segmentation
- * @returns {{x: number, y: number, width: number, height: number}|null} Bounding box
+ * @param {Object} boundingBox - Bounding box to try
+ * @param {number} candidateIndex - Index of candidate for logging
+ * @returns {Promise<{text: string, confidence: number, boundingBox: Object}>} OCR result
  */
-function findLicensePlateInSegmentedCar(image, segmentationMap, width, height, segWidth, segHeight, carClassIndex, useEntireImage) {
-  if (useEntireImage || carClassIndex === null) {
-    // Fallback: use bottom center of image
-    console.log('License plate detection: Using fallback (entire image)');
-    return {
-      x: Math.floor(width * 0.2),
-      y: Math.floor(height * 0.7),
-      width: Math.floor(width * 0.6),
-      height: Math.floor(height * 0.2)
-    };
+async function tryOCROnRegion(image, boundingBox, candidateIndex) {
+  if (boundingBox.width < 30 || boundingBox.height < 15) {
+    return { text: '', confidence: 0, boundingBox };
   }
   
-  // Find car bounding box from segmentation
-  let minX = segWidth, minY = segHeight, maxX = -1, maxY = -1;
-  let carPixelsFound = false;
-  
-  for (let y = 0; y < segHeight; y++) {
-    for (let x = 0; x < segWidth; x++) {
-      const index = y * segWidth + x;
-      if (index < segmentationMap.length && segmentationMap[index] === carClassIndex) {
-        carPixelsFound = true;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
+  try {
+    // Crop license plate region
+    let croppedCanvas = cropImage(
+      image,
+      boundingBox.x,
+      boundingBox.y,
+      boundingBox.width,
+      boundingBox.height
+    );
+    
+    // Upscale if too small (license plates need to be large enough for OCR)
+    croppedCanvas = upscaleIfNeeded(croppedCanvas, 400, 100);
+    
+    // Try multiple preprocessing methods and pick the best
+    const methods = [
+      // Method 1: Threshold (best for high contrast plates)
+      () => {
+        const gray = toGrayscale(croppedCanvas);
+        return applyThreshold(gray);
+      },
+      // Method 2: Enhanced contrast + grayscale
+      () => {
+        const enhanced = enhanceContrast(croppedCanvas);
+        return toGrayscale(enhanced);
+      },
+      // Method 3: Just grayscale
+      () => toGrayscale(croppedCanvas)
+    ];
+    
+    let bestResult = { text: '', confidence: 0 };
+    
+    for (let methodIdx = 0; methodIdx < methods.length; methodIdx++) {
+      try {
+        const processedCanvas = methods[methodIdx]();
+        
+        const { data: { text, confidence } } = await Tesseract.recognize(
+          processedCanvas,
+          'eng',
+          {
+            logger: m => {
+              if (m.status === 'recognizing text' && candidateIndex === 0 && methodIdx === 0) {
+                console.log(`OCR progress: ${Math.round(m.progress * 100)}%`);
+              }
+            }
+          }
+        );
+        
+        // Clean up text
+        const cleanedText = text
+          .replace(/\s+/g, '')
+          .replace(/[^A-Z0-9]/gi, '')
+          .toUpperCase()
+          .trim();
+        
+        // Prefer longer text with reasonable confidence
+        if (cleanedText.length > 0) {
+          const score = confidence * cleanedText.length;
+          const bestScore = bestResult.confidence * bestResult.text.length;
+          
+          if (score > bestScore || (bestResult.text.length === 0 && cleanedText.length > 0)) {
+            bestResult = { text: cleanedText, confidence };
+          }
+        }
+        
+        // If we got a good result, stop trying other methods
+        if (cleanedText.length >= 4 && confidence > 50) {
+          break;
+        }
+      } catch (err) {
+        console.warn(`OCR method ${methodIdx + 1} failed for candidate ${candidateIndex}:`, err);
       }
     }
-  }
-  
-  console.log(`License plate detection: Car bounding box in segmentation: (${minX}, ${minY}) to (${maxX}, ${maxY})`);
-  
-  if (!carPixelsFound || maxX < minX || maxY < minY) {
-    console.warn('License plate detection: No car pixels found in segmentation, using fallback');
+    
     return {
-      x: Math.floor(width * 0.2),
-      y: Math.floor(height * 0.7),
-      width: Math.floor(width * 0.6),
-      height: Math.floor(height * 0.2)
+      text: bestResult.text,
+      confidence: bestResult.confidence || 0,
+      boundingBox
     };
+  } catch (error) {
+    console.warn(`OCR failed for candidate ${candidateIndex}:`, error);
+    return { text: '', confidence: 0, boundingBox };
   }
-  
-  // Convert segmentation coordinates to image coordinates
-  const scaleX = width / segWidth;
-  const scaleY = height / segHeight;
-  
-  const carMinX = minX * scaleX;
-  const carMinY = minY * scaleY;
-  const carMaxX = maxX * scaleX;
-  const carMaxY = maxY * scaleY;
-  
-  const carWidth = carMaxX - carMinX;
-  const carHeight = carMaxY - carMinY;
-  
-  console.log(`License plate detection: Car bounding box in image: (${carMinX}, ${carMinY}) to (${carMaxX}, ${carMaxY}), size: ${carWidth}x${carHeight}`);
-  
-  // License plate is typically at bottom 15-25% of car, center region
-  // Look in the bottom portion of the car
-  const plateRegionHeight = carHeight * 0.25;
-  const plateRegionY = carMaxY - plateRegionHeight;
-  const plateRegionWidth = carWidth * 0.7;
-  const plateRegionX = carMinX + (carWidth - plateRegionWidth) / 2;
-  
-  const boundingBox = {
-    x: Math.max(0, Math.floor(plateRegionX)),
-    y: Math.max(0, Math.floor(plateRegionY)),
-    width: Math.min(width - Math.floor(plateRegionX), Math.floor(plateRegionWidth)),
-    height: Math.min(height - Math.floor(plateRegionY), Math.floor(plateRegionHeight))
-  };
-  
-  console.log(`License plate detection: Estimated plate region:`, boundingBox);
-  
-  return boundingBox;
 }
 
 /**
- * Perform OCR on license plate image
+ * Perform OCR on license plate image using YOLO-style detection
  * @param {HTMLImageElement|HTMLCanvasElement} image - Car image
- * @param {Object} segmentationResult - Result from segmentCar
+ * @param {Object} segmentationResult - Result from segmentCar (optional, for fallback)
  * @returns {Promise<{text: string, confidence: number, boundingBox: {x: number, y: number, width: number, height: number}}>} OCR result
  */
 export async function recognizeLicensePlate(image, segmentationResult) {
@@ -102,21 +113,61 @@ export async function recognizeLicensePlate(image, segmentationResult) {
     const imgWidth = image.width || image.naturalWidth;
     const imgHeight = image.height || image.naturalHeight;
     
-    // Find license plate region in segmented car
-    const boundingBox = findLicensePlateInSegmentedCar(
-      image,
-      segmentationResult.segmentationMap,
-      imgWidth,
-      imgHeight,
-      segmentationResult.segWidth,
-      segmentationResult.segHeight,
-      segmentationResult.carClassIndex,
-      segmentationResult.useEntireImage
+    console.log('License plate OCR: Using OpenCV-style detection...');
+    
+    // Use OpenCV-style detection (based on the article approach)
+    const opencvDetections = await detectLicensePlateOpenCV(image, segmentationResult);
+    
+    let candidates = [];
+    
+    if (opencvDetections.length > 0) {
+      console.log(`License plate OCR: OpenCV found ${opencvDetections.length} candidates`);
+      candidates = opencvDetections.map(det => ({
+        x: det.x,
+        y: det.y,
+        width: det.width,
+        height: det.height,
+        score: det.score
+      }));
+    } else {
+      // Fallback: use segmentation-based approach
+      console.log('License plate OCR: OpenCV found no candidates, using fallback regions');
+      
+      const searchRegion = {
+        x: Math.floor(imgWidth * 0.1),
+        y: Math.floor(imgHeight * 0.65),
+        width: Math.floor(imgWidth * 0.8),
+        height: Math.floor(imgHeight * 0.35)
+      };
+      
+      // Generate fallback candidates
+      candidates = [
+        {
+          x: Math.floor(searchRegion.x + searchRegion.width * 0.2),
+          y: Math.floor(searchRegion.y + searchRegion.height * 0.3),
+          width: Math.floor(searchRegion.width * 0.6),
+          height: Math.floor(searchRegion.height * 0.4),
+          score: 0
+        },
+        {
+          x: Math.floor(searchRegion.x + searchRegion.width * 0.15),
+          y: Math.floor(searchRegion.y + searchRegion.height * 0.4),
+          width: Math.floor(searchRegion.width * 0.7),
+          height: Math.floor(searchRegion.height * 0.35),
+          score: 0
+        }
+      ];
+    }
+    
+    // Filter out invalid candidates
+    candidates = candidates.filter(c => 
+      c.width >= 30 && c.height >= 15 && 
+      c.x >= 0 && c.y >= 0 && 
+      c.x + c.width <= imgWidth && 
+      c.y + c.height <= imgHeight
     );
     
-    if (!boundingBox || boundingBox.width < 50 || boundingBox.height < 20) {
-      console.warn('License plate detection: Bounding box too small, using fallback');
-      // Fallback: try bottom center of image
+    if (candidates.length === 0) {
       return {
         text: 'Not detected',
         confidence: 0,
@@ -129,47 +180,60 @@ export async function recognizeLicensePlate(image, segmentationResult) {
       };
     }
     
-    // Crop license plate region
-    const croppedCanvas = cropImage(
-      image,
-      boundingBox.x,
-      boundingBox.y,
-      boundingBox.width,
-      boundingBox.height
-    );
+    // Sort by score (YOLO detection score)
+    candidates.sort((a, b) => b.score - a.score);
     
-    // Preprocess for OCR: enhance contrast and convert to grayscale
-    const enhancedCanvas = enhanceContrast(croppedCanvas);
-    const grayscaleCanvas = toGrayscale(enhancedCanvas);
+    console.log(`License plate OCR: Trying top ${Math.min(candidates.length, 5)} candidate regions...`);
     
-    // Perform OCR with character whitelist (alphanumeric)
-    const { data: { text, confidence } } = await Tesseract.recognize(
-      grayscaleCanvas,
-      'eng',
-      {
-        logger: m => {
-          if (m.status === 'recognizing text') {
-            console.log(`OCR progress: ${Math.round(m.progress * 100)}%`);
+    // Try OCR on top candidates (limit to 5 to avoid too much processing)
+    const topCandidates = candidates.slice(0, 5);
+    const batchSize = 2; // Process 2 at a time to avoid overwhelming
+    let bestResult = { text: '', confidence: 0, boundingBox: topCandidates[0] };
+    
+    for (let i = 0; i < topCandidates.length; i += batchSize) {
+      const batch = topCandidates.slice(i, i + batchSize);
+      const results = await Promise.all(
+        batch.map((candidate, idx) => tryOCROnRegion(image, candidate, i + idx))
+      );
+      
+      // Find best result in this batch
+      for (const result of results) {
+        const candidateIdx = topCandidates.findIndex(c => 
+          c.x === result.boundingBox.x && 
+          c.y === result.boundingBox.y &&
+          c.width === result.boundingBox.width &&
+          c.height === result.boundingBox.height
+        ) + 1;
+        
+        console.log(`License plate OCR: Candidate ${candidateIdx} - Text: "${result.text}", Confidence: ${result.confidence}`);
+        
+        // Prefer results with actual text and reasonable confidence
+        if (result.text.length > 0) {
+          // Score: confidence * text length (prefer longer, more confident results)
+          // Also prefer results with 4+ characters (typical license plate length)
+          const lengthBonus = result.text.length >= 4 ? 1.5 : 1.0;
+          const score = result.confidence * result.text.length * lengthBonus;
+          const bestScore = bestResult.confidence * bestResult.text.length * (bestResult.text.length >= 4 ? 1.5 : 1.0);
+          
+          if (score > bestScore || (bestResult.text.length === 0 && result.text.length > 0)) {
+            bestResult = result;
           }
         }
       }
-    );
+      
+      // If we found a good result, stop trying more
+      if (bestResult.text.length >= 4 && bestResult.confidence > 40) {
+        console.log(`License plate OCR: Good result found, stopping early`);
+        break;
+      }
+    }
     
-    console.log(`License plate OCR: Raw text: "${text}", Confidence: ${confidence}`);
-    
-    // Clean up text (remove spaces, special chars, keep alphanumeric)
-    const cleanedText = text
-      .replace(/\s+/g, '')
-      .replace(/[^A-Z0-9]/gi, '')
-      .toUpperCase()
-      .trim();
-    
-    console.log(`License plate OCR: Cleaned text: "${cleanedText}"`);
+    console.log(`License plate OCR: Best result - Text: "${bestResult.text}", Confidence: ${bestResult.confidence}`);
     
     return {
-      text: cleanedText || 'Not recognized',
-      confidence: confidence || 0,
-      boundingBox
+      text: bestResult.text || 'Not recognized',
+      confidence: bestResult.confidence || 0,
+      boundingBox: bestResult.boundingBox
     };
   } catch (error) {
     console.error('Error recognizing license plate:', error);
