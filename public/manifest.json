@@ -1,0 +1,19 @@
+{
+  "name": "Car Recognition PWA",
+  "short_name": "CarRecognition",
+  "description": "Car brand classification, color detection, and license plate OCR",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/vite.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
+
