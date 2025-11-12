@@ -1,6 +1,6 @@
 /**
  * OpenCV-style image processing utilities
- * Based on license plate recognition techniques
+ * Based on license plate recognition techniques from the article
  */
 
 /**
@@ -14,8 +14,8 @@ export function gaussianBlur(imageData, kernelSize = 5) {
   const width = imageData.width;
   const height = imageData.height;
   
-  // Simple box blur approximation (faster than true Gaussian)
   const radius = Math.floor(kernelSize / 2);
+  const output = new Uint8ClampedArray(data.length);
   
   for (let y = radius; y < height - radius; y++) {
     for (let x = radius; x < width - radius; x++) {
@@ -33,13 +33,151 @@ export function gaussianBlur(imageData, kernelSize = 5) {
       }
       
       const idx = (y * width + x) * 4;
-      data[idx] = sumR / count;
-      data[idx + 1] = sumG / count;
-      data[idx + 2] = sumB / count;
+      output[idx] = sumR / count;
+      output[idx + 1] = sumG / count;
+      output[idx + 2] = sumB / count;
+      output[idx + 3] = data[idx + 3];
     }
   }
   
-  return new ImageData(data, width, height);
+  // Copy edges
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (y < radius || y >= height - radius || x < radius || x >= width - radius) {
+        const idx = (y * width + x) * 4;
+        output[idx] = data[idx];
+        output[idx + 1] = data[idx + 1];
+        output[idx + 2] = data[idx + 2];
+        output[idx + 3] = data[idx + 3];
+      }
+    }
+  }
+  
+  return new ImageData(output, width, height);
+}
+
+/**
+ * Otsu's thresholding method
+ * @param {ImageData} imageData - Grayscale image data
+ * @returns {number} Optimal threshold value
+ */
+function otsuThreshold(imageData) {
+  const data = imageData.data;
+  const width = imageData.width;
+  const height = imageData.height;
+  
+  // Build histogram
+  const histogram = new Array(256).fill(0);
+  let totalPixels = 0;
+  
+  for (let i = 0; i < data.length; i += 4) {
+    const gray = data[i];
+    histogram[gray]++;
+    totalPixels++;
+  }
+  
+  // Calculate Otsu's threshold
+  let sum = 0;
+  for (let i = 0; i < 256; i++) {
+    sum += i * histogram[i];
+  }
+  
+  let sumB = 0;
+  let wB = 0;
+  let wF = 0;
+  let maxVariance = 0;
+  let threshold = 0;
+  
+  for (let i = 0; i < 256; i++) {
+    wB += histogram[i];
+    if (wB === 0) continue;
+    
+    wF = totalPixels - wB;
+    if (wF === 0) break;
+    
+    sumB += i * histogram[i];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    
+    const variance = wB * wF * (mB - mF) * (mB - mF);
+    
+    if (variance > maxVariance) {
+      maxVariance = variance;
+      threshold = i;
+    }
+  }
+  
+  return threshold;
+}
+
+/**
+ * Apply Otsu thresholding
+ * @param {ImageData} imageData - Grayscale image data
+ * @returns {ImageData} Thresholded image
+ */
+export function otsuThresholding(imageData) {
+  const threshold = otsuThreshold(imageData);
+  const data = imageData.data;
+  const width = imageData.width;
+  const height = imageData.height;
+  const output = new Uint8ClampedArray(width * height * 4);
+  
+  for (let i = 0; i < data.length; i += 4) {
+    const gray = data[i];
+    const value = gray > threshold ? 255 : 0;
+    const idx = i;
+    output[idx] = value;
+    output[idx + 1] = value;
+    output[idx + 2] = value;
+    output[idx + 3] = 255;
+  }
+  
+  return new ImageData(output, width, height);
+}
+
+/**
+ * Apply adaptive thresholding
+ * @param {ImageData} imageData - Grayscale image data
+ * @param {number} blockSize - Block size for adaptive threshold
+ * @param {number} C - Constant subtracted from mean
+ * @returns {ImageData} Thresholded image
+ */
+export function adaptiveThreshold(imageData, blockSize = 11, C = 2) {
+  const width = imageData.width;
+  const height = imageData.height;
+  const data = imageData.data;
+  const output = new Uint8ClampedArray(width * height * 4);
+  const radius = Math.floor(blockSize / 2);
+  
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 4;
+      
+      // Calculate local mean
+      let sum = 0;
+      let count = 0;
+      
+      for (let ky = -radius; ky <= radius; ky++) {
+        for (let kx = -radius; kx <= radius; kx++) {
+          const py = Math.max(0, Math.min(height - 1, y + ky));
+          const px = Math.max(0, Math.min(width - 1, x + kx));
+          const pIdx = (py * width + px) * 4;
+          sum += data[pIdx];
+          count++;
+        }
+      }
+      
+      const mean = sum / count;
+      const value = data[idx] > (mean - C) ? 255 : 0;
+      
+      output[idx] = value;
+      output[idx + 1] = value;
+      output[idx + 2] = value;
+      output[idx + 3] = 255;
+    }
+  }
+  
+  return new ImageData(output, width, height);
 }
 
 /**
@@ -97,7 +235,6 @@ export function cannyEdgeDetection(imageData, lowThreshold = 50, highThreshold =
       if (mag > highThreshold) {
         edge = 255;
       } else if (mag > lowThreshold) {
-        // Check neighbors for edge continuation
         const dir = directions[gradIdx];
         let neighbor1 = 0, neighbor2 = 0;
         
@@ -131,7 +268,7 @@ export function cannyEdgeDetection(imageData, lowThreshold = 50, highThreshold =
 }
 
 /**
- * Find contours (connected components) in binary image
+ * Find contours (connected components) in binary image using flood fill
  * @param {ImageData} imageData - Binary image data
  * @returns {Array} Array of contours (each contour is array of {x, y} points)
  */
@@ -142,13 +279,16 @@ export function findContours(imageData) {
   const visited = new Set();
   const contours = [];
   
-  // Simple contour finding using 4-connectivity
   function getNeighbors(x, y) {
     return [
       { x: x + 1, y },
       { x: x - 1, y },
       { x, y: y + 1 },
-      { x, y: y - 1 }
+      { x, y: y - 1 },
+      { x: x + 1, y: y + 1 },
+      { x: x - 1, y: y - 1 },
+      { x: x + 1, y: y - 1 },
+      { x: x - 1, y: y + 1 }
     ];
   }
   
@@ -179,7 +319,7 @@ export function findContours(imageData) {
       }
     }
     
-    return contour.length > 10 ? contour : null; // Filter small contours
+    return contour.length > 20 ? contour : null; // Filter very small contours
   }
   
   // Find all contours
@@ -223,7 +363,43 @@ export function getBoundingRect(contour) {
 }
 
 /**
- * Apply morphological operations (dilation/erosion)
+ * Check if contour is roughly rectangular (license plates are rectangular)
+ * @param {Array} contour - Array of {x, y} points
+ * @param {Object} rect - Bounding rectangle
+ * @returns {number} Rectangularity score (0-1, higher is more rectangular)
+ */
+export function calculateRectangularity(contour, rect) {
+  if (contour.length < 4 || rect.width === 0 || rect.height === 0) return 0;
+  
+  // Calculate how much of the bounding box is filled by the contour
+  const rectArea = rect.width * rect.height;
+  const contourArea = contour.length; // Approximation
+  
+  // Check if contour points form roughly a rectangle
+  // Count points near the edges
+  let edgePoints = 0;
+  const threshold = Math.min(rect.width, rect.height) * 0.1;
+  
+  for (const point of contour) {
+    const distToLeft = point.x - rect.x;
+    const distToRight = (rect.x + rect.width) - point.x;
+    const distToTop = point.y - rect.y;
+    const distToBottom = (rect.y + rect.height) - point.y;
+    
+    if (distToLeft < threshold || distToRight < threshold || 
+        distToTop < threshold || distToBottom < threshold) {
+      edgePoints++;
+    }
+  }
+  
+  const edgeRatio = edgePoints / contour.length;
+  const fillRatio = Math.min(1, contourArea / rectArea);
+  
+  return (edgeRatio * 0.6 + fillRatio * 0.4);
+}
+
+/**
+ * Apply morphological operations (dilate/erode)
  * @param {ImageData} imageData - Binary image data
  * @param {string} operation - 'dilate' or 'erode'
  * @param {number} kernelSize - Kernel size
@@ -243,18 +419,15 @@ export function morphologicalOperation(imageData, operation = 'dilate', kernelSi
       
       for (let ky = -radius; ky <= radius; ky++) {
         for (let kx = -radius; kx <= radius; kx++) {
-          const py = y + ky;
-          const px = x + kx;
+          const py = Math.max(0, Math.min(height - 1, y + ky));
+          const px = Math.max(0, Math.min(width - 1, x + kx));
+          const pIdx = (py * width + px) * 4;
+          const value = data[pIdx];
           
-          if (py >= 0 && py < height && px >= 0 && px < width) {
-            const pIdx = (py * width + px) * 4;
-            const value = data[pIdx];
-            
-            if (operation === 'dilate') {
-              result = Math.max(result, value);
-            } else {
-              result = Math.min(result, value);
-            }
+          if (operation === 'dilate') {
+            result = Math.max(result, value);
+          } else {
+            result = Math.min(result, value);
           }
         }
       }
@@ -268,52 +441,3 @@ export function morphologicalOperation(imageData, operation = 'dilate', kernelSi
   
   return new ImageData(output, width, height);
 }
-
-/**
- * Apply adaptive thresholding
- * @param {ImageData} imageData - Grayscale image data
- * @param {number} blockSize - Block size for adaptive threshold
- * @param {number} C - Constant subtracted from mean
- * @returns {ImageData} Thresholded image
- */
-export function adaptiveThreshold(imageData, blockSize = 11, C = 2) {
-  const width = imageData.width;
-  const height = imageData.height;
-  const data = imageData.data;
-  const output = new Uint8ClampedArray(width * height * 4);
-  const radius = Math.floor(blockSize / 2);
-  
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = (y * width + x) * 4;
-      
-      // Calculate local mean
-      let sum = 0;
-      let count = 0;
-      
-      for (let ky = -radius; ky <= radius; ky++) {
-        for (let kx = -radius; kx <= radius; kx++) {
-          const py = y + ky;
-          const px = x + kx;
-          
-          if (py >= 0 && py < height && px >= 0 && px < width) {
-            const pIdx = (py * width + px) * 4;
-            sum += data[pIdx];
-            count++;
-          }
-        }
-      }
-      
-      const mean = sum / count;
-      const value = data[idx] > (mean - C) ? 255 : 0;
-      
-      output[idx] = value;
-      output[idx + 1] = value;
-      output[idx + 2] = value;
-      output[idx + 3] = 255;
-    }
-  }
-  
-  return new ImageData(output, width, height);
-}
-

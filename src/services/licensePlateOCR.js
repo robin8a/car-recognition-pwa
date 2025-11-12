@@ -29,7 +29,8 @@ async function tryOCROnRegion(image, boundingBox, candidateIndex) {
     );
     
     // Upscale if too small (license plates need to be large enough for OCR)
-    croppedCanvas = upscaleIfNeeded(croppedCanvas, 400, 100);
+    // Use larger minimum size for better character recognition
+    croppedCanvas = upscaleIfNeeded(croppedCanvas, 500, 120);
     
     // Try multiple preprocessing methods and pick the best
     const methods = [
@@ -38,13 +39,25 @@ async function tryOCROnRegion(image, boundingBox, candidateIndex) {
         const gray = toGrayscale(croppedCanvas);
         return applyThreshold(gray);
       },
-      // Method 2: Enhanced contrast + grayscale
+      // Method 2: Enhanced contrast + grayscale + threshold
+      () => {
+        const enhanced = enhanceContrast(croppedCanvas);
+        const gray = toGrayscale(enhanced);
+        return applyThreshold(gray);
+      },
+      // Method 3: Enhanced contrast + grayscale
       () => {
         const enhanced = enhanceContrast(croppedCanvas);
         return toGrayscale(enhanced);
       },
-      // Method 3: Just grayscale
-      () => toGrayscale(croppedCanvas)
+      // Method 4: Just grayscale
+      () => toGrayscale(croppedCanvas),
+      // Method 5: Upscale more + threshold (for better character recognition)
+      () => {
+        const upscaled = upscaleIfNeeded(croppedCanvas, 600, 150);
+        const gray = toGrayscale(upscaled);
+        return applyThreshold(gray);
+      }
     ];
     
     let bestResult = { text: '', confidence: 0 };
@@ -65,25 +78,82 @@ async function tryOCROnRegion(image, boundingBox, candidateIndex) {
           }
         );
         
-        // Clean up text
-        const cleanedText = text
+        // Clean up text - be more careful with character substitution
+        let cleanedText = text
           .replace(/\s+/g, '')
           .replace(/[^A-Z0-9]/gi, '')
           .toUpperCase()
           .trim();
         
+        // Common OCR mistakes: try to correct them
+        // G/0 confusion (common - G looks like 0), O/0 confusion, I/1 confusion
+        // But be conservative - only if it makes sense
+        cleanedText = cleanedText
+          .replace(/[G]/g, (match, offset) => {
+            // If surrounded by numbers or at start/end with numbers nearby, likely 0
+            if (offset > 0 && offset < cleanedText.length - 1) {
+              const prev = cleanedText[offset - 1];
+              const next = cleanedText[offset + 1];
+              if (/\d/.test(prev) && /\d/.test(next)) {
+                return '0'; // G between numbers is likely 0
+              }
+            } else if (offset === 0 && cleanedText.length > 1 && /\d/.test(cleanedText[1])) {
+              // G at start followed by number
+              return '0';
+            } else if (offset === cleanedText.length - 1 && cleanedText.length > 1 && /\d/.test(cleanedText[offset - 1])) {
+              // G at end preceded by number
+              return '0';
+            }
+            return match;
+          })
+          .replace(/[O]/g, (match, offset) => {
+            // If surrounded by numbers, likely 0
+            if (offset > 0 && offset < cleanedText.length - 1) {
+              const prev = cleanedText[offset - 1];
+              const next = cleanedText[offset + 1];
+              if ((/\d/.test(prev) || prev === '0') && (/\d/.test(next) || next === '0')) {
+                return '0';
+              }
+            }
+            return match;
+          })
+          .replace(/[I]/g, (match, offset) => {
+            // If surrounded by numbers, likely 1
+            if (offset > 0 && offset < cleanedText.length - 1) {
+              const prev = cleanedText[offset - 1];
+              const next = cleanedText[offset + 1];
+              if (/\d/.test(prev) && /\d/.test(next)) {
+                return '1';
+              }
+            }
+            return match;
+          });
+        
         // Prefer longer text with reasonable confidence
+        // Heavy preference for 6+ characters
         if (cleanedText.length > 0) {
-          const score = confidence * cleanedText.length;
-          const bestScore = bestResult.confidence * bestResult.text.length;
+          const lengthBonus = cleanedText.length >= 6 ? 5.0 : 
+            (cleanedText.length >= 5 ? 3.0 : 
+            (cleanedText.length >= 4 ? 2.0 : 1.0));
+          const score = confidence * cleanedText.length * lengthBonus;
+          
+          const bestLengthBonus = bestResult.text.length >= 6 ? 5.0 : 
+            (bestResult.text.length >= 5 ? 3.0 : 
+            (bestResult.text.length >= 4 ? 2.0 : 1.0));
+          const bestScore = bestResult.confidence * bestResult.text.length * bestLengthBonus;
           
           if (score > bestScore || (bestResult.text.length === 0 && cleanedText.length > 0)) {
             bestResult = { text: cleanedText, confidence };
           }
         }
         
-        // If we got a good result, stop trying other methods
-        if (cleanedText.length >= 4 && confidence > 50) {
+        // If we got a good result (6+ chars), stop trying other methods
+        if (cleanedText.length >= 6 && confidence > 35) {
+          break;
+        }
+        
+        // Also stop for 5+ chars with high confidence
+        if (cleanedText.length >= 5 && confidence > 55) {
           break;
         }
       } catch (err) {
@@ -185,10 +255,12 @@ export async function recognizeLicensePlate(image, segmentationResult) {
     
     console.log(`License plate OCR: Trying top ${Math.min(candidates.length, 5)} candidate regions...`);
     
-    // Try OCR on top candidates (limit to 5 to avoid too much processing)
-    const topCandidates = candidates.slice(0, 5);
-    const batchSize = 2; // Process 2 at a time to avoid overwhelming
-    let bestResult = { text: '', confidence: 0, boundingBox: topCandidates[0] };
+    // Try OCR on top candidates - validate detection with OCR results
+    // Try more candidates since we now search both front and rear
+    const topCandidates = candidates.slice(0, 15);
+    const batchSize = 3; // Process 3 at a time
+    let bestResult = { text: '', confidence: 0, boundingBox: topCandidates[0] || null };
+    const ocrResults = [];
     
     for (let i = 0; i < topCandidates.length; i += batchSize) {
       const batch = topCandidates.slice(i, i + batchSize);
@@ -196,7 +268,7 @@ export async function recognizeLicensePlate(image, segmentationResult) {
         batch.map((candidate, idx) => tryOCROnRegion(image, candidate, i + idx))
       );
       
-      // Find best result in this batch
+      // Store all results for validation
       for (const result of results) {
         const candidateIdx = topCandidates.findIndex(c => 
           c.x === result.boundingBox.x && 
@@ -207,25 +279,77 @@ export async function recognizeLicensePlate(image, segmentationResult) {
         
         console.log(`License plate OCR: Candidate ${candidateIdx} - Text: "${result.text}", Confidence: ${result.confidence}`);
         
+        ocrResults.push({
+          ...result,
+          candidateIndex: candidateIdx,
+          originalScore: topCandidates[candidateIdx - 1]?.score || 0
+        });
+        
         // Prefer results with actual text and reasonable confidence
         if (result.text.length > 0) {
-          // Score: confidence * text length (prefer longer, more confident results)
-          // Also prefer results with 4+ characters (typical license plate length)
-          const lengthBonus = result.text.length >= 4 ? 1.5 : 1.0;
-          const score = result.confidence * result.text.length * lengthBonus;
-          const bestScore = bestResult.confidence * bestResult.text.length * (bestResult.text.length >= 4 ? 1.5 : 1.0);
+          // Enhanced scoring: combine detection score with OCR confidence
+          const detectionScore = topCandidates[candidateIdx - 1]?.score || 0;
           
-          if (score > bestScore || (bestResult.text.length === 0 && result.text.length > 0)) {
-            bestResult = result;
+          // Heavy preference for 6+ character results (typical license plate length)
+          let lengthBonus = 1.0;
+          if (result.text.length >= 6) {
+            lengthBonus = 5.0; // Very high bonus for 6+ characters
+          } else if (result.text.length >= 5) {
+            lengthBonus = 3.0;
+          } else if (result.text.length >= 4) {
+            lengthBonus = 2.0;
+          } else if (result.text.length >= 3) {
+            lengthBonus = 1.5;
+          }
+          
+          const confidenceBonus = result.confidence > 50 ? 1.5 : (result.confidence > 30 ? 1.2 : 1.0);
+          
+          // Combined score: detection score + OCR validation
+          // For 6+ characters, heavily weight OCR result
+          const ocrWeight = result.text.length >= 6 ? 0.7 : 0.5;
+          const detectionWeight = result.text.length >= 6 ? 0.3 : 0.5;
+          
+          const combinedScore = (detectionScore * detectionWeight) + 
+            (result.confidence * result.text.length * lengthBonus * confidenceBonus * ocrWeight);
+          
+          const bestLengthBonus = bestResult.text.length >= 6 ? 5.0 : 
+            (bestResult.text.length >= 5 ? 3.0 : 
+            (bestResult.text.length >= 4 ? 2.0 : 
+            (bestResult.text.length >= 3 ? 1.5 : 1.0)));
+          const bestOcrWeight = bestResult.text.length >= 6 ? 0.7 : 0.5;
+          const bestDetectionWeight = bestResult.text.length >= 6 ? 0.3 : 0.5;
+          const bestConfidenceBonus = bestResult.confidence > 50 ? 1.5 : (bestResult.confidence > 30 ? 1.2 : 1.0);
+          
+          const bestCombinedScore = (bestResult.originalScore || 0) * bestDetectionWeight + 
+            (bestResult.confidence * bestResult.text.length * bestLengthBonus * bestConfidenceBonus * bestOcrWeight);
+          
+          if (combinedScore > bestCombinedScore || (bestResult.text.length === 0 && result.text.length > 0)) {
+            bestResult = { ...result, originalScore: detectionScore };
           }
         }
       }
       
-      // If we found a good result, stop trying more
-      if (bestResult.text.length >= 4 && bestResult.confidence > 40) {
-        console.log(`License plate OCR: Good result found, stopping early`);
+      // If we found a very good result (6+ chars with decent confidence), stop trying more
+      if (bestResult.text.length >= 6 && bestResult.confidence > 40) {
+        console.log(`License plate OCR: Excellent result found (${bestResult.text.length} chars), stopping early`);
         break;
       }
+      
+      // Also stop if we found 5+ chars with high confidence
+      if (bestResult.text.length >= 5 && bestResult.confidence > 60) {
+        console.log(`License plate OCR: Good result found (${bestResult.text.length} chars, ${bestResult.confidence}% confidence), stopping early`);
+        break;
+      }
+    }
+    
+    // If no good OCR result, prefer candidate with highest detection score
+    if (bestResult.text.length === 0 && topCandidates.length > 0) {
+      console.log('License plate OCR: No OCR text found, using highest scored detection');
+      bestResult = {
+        text: 'Not recognized',
+        confidence: 0,
+        boundingBox: topCandidates[0]
+      };
     }
     
     console.log(`License plate OCR: Best result - Text: "${bestResult.text}", Confidence: ${bestResult.confidence}`);
